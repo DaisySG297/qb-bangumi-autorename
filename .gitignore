@@ -1,0 +1,20 @@
+# 运行产物与临时文件
+logs/
+_work/
+__pycache__/
+_残留待处理/
+
+# 缓存(含本机库路径, 可再生)
+bgm_cache.json
+tmdb_web_seasons_cache.json
+*_cache.json
+
+# 第三方改名工具(体积大且非本项目代码)
+*.exe
+
+# 脚本备份
+*.bak_*
+
+# 系统杂项
+desktop.ini
+Thumbs.db
