@@ -259,7 +259,19 @@ def _prepare_log_file():
 
 def log(msg, level="INFO"):
     line = f"[{now().strftime('%Y-%m-%d %H:%M:%S')}] [{level}] {msg}"
-    print(line)
+    try:
+        print(line)
+    except UnicodeEncodeError:
+        # qB autorun 环境下 stdout 是 GBK 控制台, 名字含 ½/♪ 等 GBK 外字符时
+        # 会 UnicodeEncodeError 崩溃(实测 2026-11-09 乱马½) -> 用 ASCII 转义兜底
+        try:
+            import os as _os
+            enc = getattr(sys.stdout, "encoding", None) or "gbk"
+            print(line.encode(enc, "backslashreplace").decode(enc, "replace"))
+        except Exception:
+            pass
+    except Exception:
+        pass
     try:
         if _RUN["active"] and level in ("WARN", "ERROR"):
             # 运行期告警入缓冲区, 收尾时随汇总卡片一起推送(避免逐条刷屏)
@@ -431,6 +443,20 @@ def force_rmtree(path):
         pass
 
 
+def _pid_alive(pid):
+    """检测进程是否存活(仅 Windows); 检测失败时保守视为存活"""
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE
+        if h:
+            k32.CloseHandle(h)
+            return True
+        return False
+    except Exception:
+        return True
+
+
 def acquire_lock(timeout_sec=1800):
     os.makedirs(WORK_DIR, exist_ok=True)
     lock = os.path.join(WORK_DIR, ".lock")
@@ -443,9 +469,20 @@ def acquire_lock(timeout_sec=1800):
             return lock
         except FileExistsError:
             try:
+                # 持有者进程已死 -> 立即视为陈旧锁(实测 2026-11-09: 崩溃弹窗
+                # 实例被强杀后遗留 .lock, 后续实例干等 30 分钟)
+                try:
+                    with open(lock, "r") as _lf:
+                        _holder = int((_lf.read() or "0").strip())
+                    if _holder and not _pid_alive(_holder):
+                        os.remove(lock)
+                        log(f"移除陈旧锁文件(持有者 PID {_holder} 已退出)", "WARN")
+                        continue
+                except (ValueError, OSError):
+                    pass
                 if time.time() - os.path.getmtime(lock) > 1800:  # 陈旧锁
                     os.remove(lock)
-                    log("移除陈旧锁文件", "WARN")
+                    log("移除陈旧锁文件(超时)", "WARN")
                     continue
             except OSError:
                 pass
@@ -2334,6 +2371,20 @@ SEASON_OVERRIDES = [
                  "第三季", "season 3"],
         "season": 1,
     },
+    {
+        # 夜樱家的大作战 第二季(2026-04 起; 第2部分 2026-10-11 起): LoliHouse 用
+        # **跨季绝对集号**(第一季 27 话, 所以 S2 第1话=28、第2部分首话=40)。
+        # ani-rss 的订阅名"第二季 第2部分"不含季标记, 文件名也无 Sxx, 季推断落到
+        # Season 1 -> 2026-11-11 实测: 40/41 被存成 S02E40/E41, 42/43 被存成
+        # S01E42/E43(集号越界只是 WARN, 拦不住), Emby 拿到一堆无元数据的集。
+        # ep_offset = -27(S1 总集数): 绝对号回排为每季编号 E40->E13 … E44->E17。
+        # ⚠ 该剧若出第三季且改用"每季编号", 删除本条; 若仍用绝对号, 把 -27 改为
+        #    -(S1+S2 累计集数)。
+        "show": ["夜樱家的大作战", "夜櫻家的大作戰", "夜樱家大作战"],
+        "file": ["yozakura", "夜樱家", "夜櫻家"],
+        "season": 2,
+        "ep_offset": -27,
+    },
 ]
 
 
@@ -3245,25 +3296,39 @@ def pre_release_torrent(hash_id, torrent_name, dry_run=False):
     """不做种模式: 处理开始前先释放 qB 对暂存文件的持有(删种/暂停), 再移动文件。
     否则移动文件期间 qB 仍持有活动任务, 会对被移走的文件报 I/O 错误(file_open)弹窗。
     SEED_ACTION=delete → 先删种子任务(deleteFiles=false, 文件保留供搬移入库);
-    SEED_ACTION=pause  → 先暂停(可人工恢复的回滚点)。dry-run 完全不动 qB。"""
+    SEED_ACTION=pause  → 先暂停(可人工恢复的回滚点)。dry-run 完全不动 qB。
+    返回 True=已释放(或无需释放); False=释放失败(调用方必须中止搬移)。
+    2026-11-16 修复: 之前失败仅告警后继续搬移, 若 qB 恰好不可用(如被重启),
+    文件被搬走而 qB 任务残留 -> 任务集体变 missingFiles(丢失文件)。
+    现改为: 失败先重试(覆盖 qB 重启恢复窗口), 重试耗尽则中止搬移, 原地保留待补处理。"""
     if TRANSFER_MODE == "seed" or SEED_ACTION not in ("pause", "delete") or not hash_id:
-        return
+        return True
     if dry_run:
-        return
-    try:
-        if SEED_ACTION == "delete":
-            # deleteFiles=false: 只删任务, 暂存文件保留, 后续流程照常搬移入库
-            qb_api("/api/v2/torrents/delete", {"hashes": hash_id, "deleteFiles": "false"})
-            log(f"已删除种子任务(文件保留, 移动入库中): {torrent_name}")
-        else:
-            try:
-                # qB 5.x 推荐 /torrents/stop; 旧版回退 /torrents/pause
-                qb_api("/api/v2/torrents/stop", {"hashes": hash_id})
-            except Exception:
-                qb_api("/api/v2/torrents/pause", {"hashes": hash_id})
-            log(f"已预暂停种子(防止搬移期间 I/O 错误): {torrent_name}")
-    except Exception as e:
-        log(f"前置释放种子({SEED_ACTION})失败(继续处理): {e}", "WARN")
+        return True
+    attempts = 5
+    for i in range(1, attempts + 1):
+        try:
+            if SEED_ACTION == "delete":
+                # deleteFiles=false: 只删任务, 暂存文件保留, 后续流程照常搬移入库
+                qb_api("/api/v2/torrents/delete", {"hashes": hash_id, "deleteFiles": "false"})
+                log(f"已删除种子任务(文件保留, 移动入库中): {torrent_name}")
+            else:
+                try:
+                    # qB 5.x 推荐 /torrents/stop; 旧版回退 /torrents/pause
+                    qb_api("/api/v2/torrents/stop", {"hashes": hash_id})
+                except Exception:
+                    qb_api("/api/v2/torrents/pause", {"hashes": hash_id})
+                log(f"已预暂停种子(防止搬移期间 I/O 错误): {torrent_name}")
+            return True
+        except Exception as e:
+            if i < attempts:
+                log(f"前置释放种子({SEED_ACTION})失败({i}/{attempts}), 20s 后重试: {e}", "WARN")
+                time.sleep(20)
+            else:
+                log(f"前置释放种子({SEED_ACTION})连续 {attempts} 次失败, 中止本次搬移"
+                    f"(种子任务与暂存文件均原地保留, 待补处理): {e}", "ERROR")
+                return False
+    return False
 
 
 # ---------------------------- 主流程 ----------------------------
@@ -3277,14 +3342,34 @@ def process(torrent_name, content_path, save_path, category, tags, hash_id, dry_
     log(f"开始处理: {torrent_name} | 分类={category} | 路径={content_path}")
     _RUN["meta"].update(torrent=torrent_name, category=category, dry_run=dry_run)
     notify("start", f"开始处理 `{torrent_name}`")
-    pre_release_torrent(hash_id, torrent_name, dry_run=dry_run)
-    if not os.path.exists(content_path):
+    # 删种先行(实测 2026-11-09: 校验通过后再删种的窗口期里, qB 仍持有任务并对
+    # 已被移走/搬空的文件报 I/O 错误弹窗; 且旧自动删种失效的根因是 qB 重启后
+    # autorun 配置被清空, 种子滞留做种 -> 文件已入库 -> 反复 I/O 报错)。
+    # 只要确认文件确实在盘上(内容路径或保存目录任一存在)就立刻删种
+    # (deleteFiles=false, 文件保留供搬移), qB 从此不再持有这些文件,
+    # I/O 错误从根上消失。两个路径都不存在(文件真丢)才保留种子不删, 留待重试。
+    # 多层嵌套目录种子容错(实测 2026-11-09 太空船 Nix-Raws): qB 的 %F 是嵌套
+    # 目录深处的文件路径, 一旦该路径因 qB 移动/嵌套结构不准确而失效, 就回退到
+    # %D(save_path 保存目录)递归收集, 避免"路径不存在"误判导致丢文件/孤儿。
+    resolved_path = content_path
+    if not os.path.exists(content_path) and save_path and os.path.isdir(save_path):
+        log(f"内容路径不存在, 回退到保存目录递归收集: {save_path}", "WARN")
+        resolved_path = save_path
+
+    if not os.path.exists(resolved_path):
         raise RuntimeError(f"内容路径不存在: {content_path}")
 
-    if not wait_content_ready(content_path):
+    # 文件在盘上 -> 立即释放种子任务(删种/暂停), 之后所有失败都只影响文件搬移,
+    # 不会再让 qB 抱着被移走的文件报 I/O 错误
+    # 2026-11-16: 释放失败(含重试耗尽)必须中止搬移, 否则 qB 任务残留 -> missingFiles
+    if not pre_release_torrent(hash_id, torrent_name, dry_run=dry_run):
+        raise RuntimeError(
+            f"前置释放种子失败(qB 不可达), 已中止搬移: 种子任务与暂存文件均原地保留, 待补处理 | {torrent_name}")
+
+    if not wait_content_ready(resolved_path):
         raise RuntimeError("等待文件就绪超时(仍有 .!qB 临时文件)")
 
-    media_files = collect_media_files(content_path)
+    media_files = collect_media_files(resolved_path)
     if not media_files:
         log("任务中无媒体文件(视频/字幕), 仅跳过入库")
         notify("skip", "任务中无媒体文件(视频/字幕), 仅跳过入库")
@@ -3380,6 +3465,14 @@ def process(torrent_name, content_path, save_path, category, tags, hash_id, dry_
 
 def _main():
     global TRANSFER_MODE
+    # qB autorun 环境下 stdout 为 GBK 编码, 名称含 ½/♪ 等 GBK 外字符时任何
+    # print 都会 UnicodeEncodeError 崩溃(实测 2026-11-09) -> 全局改为 replace
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            if _s and hasattr(_s, "reconfigure"):
+                _s.reconfigure(errors="replace")
+        except Exception:
+            pass
     argv = list(sys.argv[1:])
     dry_run = "--dry-run" in argv
     if "--seed" in argv:
