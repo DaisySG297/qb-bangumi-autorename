@@ -12,8 +12,18 @@ tmdb_web_seasons_cache.json
 # 第三方改名工具(体积大且非本项目代码)
 *.exe
 
+# 密钥(明文凭据, 绝不入库)
+secrets.json
+
+# PyInstaller 构建产物
+_build/
+
 # 脚本备份
 *.bak_*
+
+# 手工备份目录(不入库)
+_字幕组替换备份/
+_字节组替换备份/
 
 # 系统杂项
 desktop.ini

@@ -14,11 +14,12 @@ qb_rename_move.py — qBittorrent 番剧下载完成 → 自动改名 → 移动
        缓存 → 库内已有目录(忽略年份/繁简/标点) → Bangumi 规范名对齐
        → TMDB 反查兜底(非中文发布名: 中文名二次反查后对齐既有目录/新建) → ani-rss 目录名回退
      规则 A: 库内已有同一部番剧时, 新一季**对齐既有目录**, 不另建分叉目录
-     规则 B: 目录年份**必须对齐 TMDB 首播年**(经 Emby RemoteSearch 反查, 无需 API Key)。
+     规则 B: 目录年份**必须对齐 TMDB 首播年**(脚本自己查 TMDB, Emby 仅兜底)。
              年份不符时自动重命名既有目录并同步 tvshow.nfo。
              ⚠ 这是 Emby 能匹配到 TMDB 元数据的前提: 年份错(如第二季年 2026 而首播年 2022)
                会让 Emby 检索 TMDB 得到 0 条结果, 条目退化为无元数据(ProviderIds 为空)。
   5. 季号以 ani-rss(TMDB) 为准, 同步修正文件名 Sxx
+     季结构/季名/各季集数同理: TMDB 官方 API(脚本自持, 可经本机代理) → Emby → 官网页面
   6. 匹配成功 → 移入 <库根>\\<文件夹>\\Season N\\(扁平结构);
      未匹配   → 不入库, 改名后文件移入 F:\\BangumiTools\\待归档\\<任务名>\\, 可 --retry 重试
   7. 同集冲突(按主/备组角色): 主组已在库→备组新文件直接丢弃; 新到主组、库内为备组→整套替换(旧移冲突备份); 角色不明→同大小去重/不同大小旧移冲突备份, 新入库
@@ -34,10 +35,14 @@ qBittorrent 设置(下载完成后运行外部程序):
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
 import shutil
+import socket
+import ssl
+import struct
 import subprocess
 import sys
 import time
@@ -52,6 +57,32 @@ from difflib import SequenceMatcher
 # 为什么必须分开: STAGE_DIR 是 ani-rss 的下载落点, 处理干净时应当只剩下载内容;
 # 工具文件混在里面会让「暂存是否清空」无法判断, 也容易被当成残留或误加种子。
 TOOLS_DIR = r"F:\BangumiTools"
+
+
+def _load_secret(name, *env_names):
+    r"""读取密钥: 环境变量(按 env_names 顺序) > TOOLS_DIR\secrets.json > 空字符串。
+
+    为什么不写死在源码里: 本仓库是**公开**的(github.com/DaisySG297/qb-bangumi-autorename),
+    2026-12-02 排查时发现 qB / ani-rss / Emby / TMDB / 钉钉 的凭据均以明文躺在公开仓库里。
+    故全部外置, 仓库内只留读取逻辑。secrets.json 已在 .gitignore 内, 不会误提交。
+    格式: {"TMDB_API_KEY": "...", "EMBY_API_KEY": "...", ...} —— 键名同第一个参数。
+    """
+    for n in env_names or (name,):
+        v = (os.environ.get(n) or "").strip()
+        if v:
+            return v
+    p = os.path.join(TOOLS_DIR, "secrets.json")
+    try:
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as f:
+                val = (json.load(f) or {}).get(name)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    except Exception:
+        pass                      # 配置缺失/损坏不致命: 调用方按空值降级
+    return ""
+
+
 RENAME_EXE = os.path.join(TOOLS_DIR, "番剧批量重命名(字幕版).exe")
 # 媒体库根目录列表: 匹配既有番剧目录时全部搜索; 新建目录落在 DEFAULT_LIBRARY_DIR
 LIBRARY_DIRS = [
@@ -102,11 +133,11 @@ SEED_ACTION = "delete"
 # 命令行可用 --seed / --no-seed 临时覆盖本配置
 TRANSFER_MODE = "no_seed"   # "no_seed" | "seed"
 QB_HOST = "http://127.0.0.1:33900"
-QB_API_KEY = "***REMOVED***"
+QB_API_KEY = _load_secret("QB_API_KEY", "QBR_QB_APIKEY")
 
 # ani-rss API(主/备组角色识别): 同集冲突时主组替换备组、备组遇已入库主组直接丢弃
 ANIRSS_API_BASE = "http://192.168.5.123:7789"
-ANIRSS_API_KEY = "***REMOVED***"
+ANIRSS_API_KEY = _load_secret("ANIRSS_API_KEY", "QBR_ANIRSS_KEY")
 ANIRSS_ROLES_TTL = 600   # 订阅角色缓存秒数
 
 # --- 钉钉通知(群自定义机器人 Webhook) ---
@@ -117,9 +148,8 @@ ANIRSS_ROLES_TTL = 600   # 订阅角色缓存秒数
 # 通知形态: **每次脚本运行汇总为一条卡片**(非逐条刷屏), 运行中的 WARN/ERROR 明细一并附上;
 # 发送失败只写日志, 绝不中断或影响入库主流程
 DINGTALK_ENABLED = True
-DINGTALK_WEBHOOK = ("https://oapi.dingtalk.com/robot/send?access_token="
-                    "***REMOVED***")
-DINGTALK_SECRET = ("***REMOVED***")
+DINGTALK_WEBHOOK = _load_secret("DINGTALK_WEBHOOK", "QBR_DINGTALK_WEBHOOK")
+DINGTALK_SECRET = _load_secret("DINGTALK_SECRET", "QBR_DINGTALK_SECRET")
 DINGTALK_KEYWORD = "番剧入库"   # 消息标题恒含该词(与"自定义关键词"安全设置配套)
 DINGTALK_AT_ALL = False        # 是否 @所有人(按需求: 否)
 DINGTALK_TIMEOUT = 8           # 单次请求超时(秒); 超时即放弃推送, 不阻塞入库
@@ -131,14 +161,20 @@ DINGTALK_EVENTS = {"start", "skip", "result", "fail", "retry"}
 USE_BGM_API = True          # 通过 Bangumi API 获取 中文名; 失败时回退原名
 BGM_UA = "daisysg-panel/1.0 (https://daisysg.xyz)"
 
-# --- TMDB 首播年权威来源(经 Emby 服务端的 RemoteSearch 反查, 无需 TMDB API Key) ---
+# --- TMDB 首播年权威来源 ---
 # 为什么必须用 TMDB: Emby 剧集匹配完全依赖 TMDB 的 "首播年"。若目录/ nfo 里的年份
 # 写成"第二季播出的年份"(如 青之芦苇 (2026)), Emby 按该年检索 TMDB 会得到 0 条结果,
 # 条目退化为无元数据(ProviderIds 为空, 无封面/简介/剧集信息)。
 # 因此目录年份必须对齐 TMDB 上该剧 first_air_date 的年份, 与第几季无关。
+# 取数通道(优先级见 tmdb_lookup):
+#   ① TMDB 官方 API 直查 —— 脚本自己查, 不需要 Emby 在运行;
+#   ② Emby /Items/RemoteSearch/Series —— 内置 TMDB 凭据, 作兜底。
+# 2026-12-02 教训: Emby 被异常终止后, 只走 ② 的版本整条链路降级(年份沿用缓存、
+# 季号合并校验被跳过), 入库质量静默变差且不报错 —— 故改为脚本自持 ①。
 USE_TMDB_YEAR = True
 EMBY_HOST = "http://192.168.5.123:8094"
-EMBY_API_KEY = "***REMOVED***"
+# 密钥外置(见文件顶部 _load_secret): 本地放 secrets.json, 仓库内不留明文。
+EMBY_API_KEY = _load_secret("EMBY_API_KEY", "QBR_EMBY_APIKEY")
 TMDB_YEAR_TOLERANCE = 1     # 库内目录年份与 TMDB 首播年相差 > 该值时视为需校正
 # 同名不同版作品(如 乱马½ 1989 版 / 2024 重制版)在 TMDB 是独立条目。
 # ani-rss 目录年份=该季播出年, 与既有目录(第一季/旧版)年份差超过该值时不视为同一部,
@@ -160,11 +196,30 @@ TMDB_ECHO_GUARD = True
 TMDB_WEB_SEASONS = True
 TMDB_WEB_SEASON_TTL_DAYS = 3        # 官网季列表缓存有效期(季结构变化很慢)
 # 可选: TMDB v3 API Key(免费申请: https://www.themoviedb.org/settings/api)。
-# 填写后季列表优先走官方 API(结构化 JSON); 为空则解析官网页面(实测可用, 无需密钥)。
-# 注意: API 无密钥时返回 401 "Invalid API key" —— 这是**鉴权失败而非网络封锁**,
-# 本机到 api.themoviedb.org 的连通性正常。
-# ⚠ 本文件含密钥, 勿整份复制进公开仓库(`bangumi-rename-for-emby`)——公开版请留空值。
-TMDB_API_KEY = "***REMOVED***"
+# 填写后季列表与剧集检索优先走官方 API(结构化 JSON); 为空则解析官网页面 + 回退 Emby。
+# 注意: API 无密钥时返回 401 "Invalid API key" —— 这是**鉴权失败而非网络封锁**。
+# ⚠ 明文密钥不进仓库: 本值由 _load_secret 从 secrets.json / 环境变量读取(公开仓库留空)。
+TMDB_API_KEY = _load_secret("TMDB_API_KEY", "QBR_TMDB_APIKEY")
+
+# --- TMDB 官方 API 直连层(让脚本自持查询能力, 不依赖 Emby 进程) ---
+# 连通性实测(2026-12-02): 裸连 api.themoviedb.org 丢包(12s 超时), 经本机
+# 127.0.0.1:10808 的 SOCKS5 代理 2.3s 返回 200。故按 "direct -> 代理" 逐个试探,
+# 命中后把通道写入 logs/tmdb_api_net.json 供后续运行复用 —— 每次入库都是**新进程**,
+# 只靠内存缓存会让每集都重付一次 6s 试探成本。
+TMDB_API_DIRECT = True       # 总开关: False 则完全回到"只经 Emby"的老路径
+TMDB_API_BASE = "https://api.themoviedb.org/3"
+# 依次试探的通道; "direct" 为裸连, 其余为代理(支持 socks5h:// 与 http:// CONNECT)
+TMDB_API_MODES = [
+    "direct",
+    "socks5h://127.0.0.1:10808",
+    "socks5h://127.0.0.1:7890",
+    "http://127.0.0.1:7890",
+    "http://127.0.0.1:10809",
+]
+TMDB_API_PROBE_TIMEOUT = 6   # 首次试探单个通道的超时(秒); 通道确定后改用 TMDB_API_TIMEOUT
+TMDB_API_TIMEOUT = 15        # 通道确定后的常规请求超时
+TMDB_API_DEAD_COOLDOWN = 45  # 全通道失败后的冷却秒数(冷却期内不再空等, 之后重新试探)
+TMDB_API_NET_STATE = os.path.join(TOOLS_DIR, "logs", "tmdb_api_net.json")
 
 VIDEO_EXTS = {".mp4", ".mkv", ".m4v", ".avi", ".mov", ".wmv", ".flv", ".rmvb", ".ts", ".m2ts"}
 SUB_EXTS = {".ass", ".srt", ".ssa", ".vtt", ".sup", ".mks"}
@@ -1027,24 +1082,360 @@ def bgm_search(keyword):
 
 
 # ---------------------------- TMDB 权威年份 / 剧集 ID ----------------------------
+# ---------------------------- TMDB 官方 API 直连层 ----------------------------
+# 目标: 入库脚本**自己**取 TMDB 数据(首播年/规范名/季结构/各季集数), Emby 只作兜底。
+# 为什么不用 urllib 直连: 本机需要经 SOCKS5 代理出去, 而 urllib 不支持 socks。
+# 这里用 socket 手工建隧道(socks5h / HTTP CONNECT)+ ssl 包装, 再交给 http.client
+# 发请求 —— 纯标准库, 打包进 exe 无额外依赖, 也不需要装 PySocks。
+_TMDB_NET = {"mode": None, "dead_until": 0.0}   # mode: None=未定/"direct"/代理URL/"none"
+_TMDB_API_TV_MEM = {}           # tmdb_id -> 详情 dict
+_TMDB_API_SEASON_MEM = {}       # (tmdb_id, season) -> 季详情 dict
+TMDB_UA = "daisysg-archive/1.0 (https://daisysg.xyz)"
+
+
+def _recv_exact(sock, n):
+    """读满 n 字节(recv 可能短读, SOCKS5 响应必须按长度精确解析)"""
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise OSError("连接被对端关闭")
+        buf += chunk
+    return buf
+
+
+def _socks5_tunnel(host, port, phost, pport, timeout):
+    """经 SOCKS5 代理建立到 host:port 的隧道(socks5h 语义: 域名交代理解析)"""
+    s = socket.create_connection((phost, pport), timeout=timeout)
+    try:
+        s.settimeout(timeout)
+        s.sendall(b"\x05\x01\x00")
+        if _recv_exact(s, 2) != b"\x05\x00":
+            raise OSError("SOCKS5 握手被拒(代理不接受无认证方式)")
+        name = host.encode("idna")
+        if len(name) > 255:
+            raise OSError("目标域名过长")
+        s.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name
+                  + struct.pack(">H", int(port)))
+        rep = _recv_exact(s, 4)
+        if rep[0:1] != b"\x05" or rep[1] != 0:
+            raise OSError(f"SOCKS5 CONNECT 失败(code={rep[1]})")
+        atyp = rep[3]
+        if atyp == 1:
+            _recv_exact(s, 4)
+        elif atyp == 3:
+            _recv_exact(s, _recv_exact(s, 1)[0])
+        elif atyp == 4:
+            _recv_exact(s, 16)
+        _recv_exact(s, 2)          # 绑定端口
+        return s
+    except Exception:
+        try:
+            s.close()
+        except OSError:
+            pass
+        raise
+
+
+def _http_tunnel(host, port, phost, pport, timeout):
+    """经 HTTP 代理的 CONNECT 建立隧道(备选通道, 兼容 Clash/v2ray 的 http 入站)"""
+    s = socket.create_connection((phost, pport), timeout=timeout)
+    try:
+        s.settimeout(timeout)
+        s.sendall((f"CONNECT {host}:{int(port)} HTTP/1.1\r\n"
+                   f"Host: {host}:{int(port)}\r\n\r\n").encode("ascii"))
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = s.recv(512)
+            if not chunk:
+                raise OSError("HTTP 代理 CONNECT 无响应")
+            head += chunk
+            if len(head) > 8192:
+                raise OSError("HTTP 代理 CONNECT 响应异常(过长)")
+        status = head.split(b"\r\n", 1)[0].decode("latin-1", "ignore")
+        if " 200" not in status:
+            raise OSError("HTTP 代理 CONNECT 被拒: " + status)
+        return s
+    except Exception:
+        try:
+            s.close()
+        except OSError:
+            pass
+        raise
+
+
+def _open_tunnel(host, port, mode, timeout):
+    if mode == "direct":
+        return socket.create_connection((host, port), timeout=timeout)
+    u = urllib.parse.urlsplit(mode)
+    if not u.hostname:
+        raise OSError(f"代理地址非法: {mode}")
+    pport = u.port or (1080 if u.scheme.startswith("socks") else 8080)
+    if u.scheme.startswith("socks5"):
+        return _socks5_tunnel(host, port, u.hostname, pport, timeout)
+    if u.scheme == "http":
+        return _http_tunnel(host, port, u.hostname, pport, timeout)
+    raise OSError(f"不支持的代理协议: {mode}")
+
+
+def _https_get(url, timeout, mode, accept="application/json"):
+    """经指定通道做一次 HTTPS GET, 返回 (status, body bytes); 连接层失败抛异常。"""
+    u = urllib.parse.urlsplit(url)
+    host = u.hostname or ""
+    port = u.port or 443
+    path = u.path + (("?" + u.query) if u.query else "")
+    raw = _open_tunnel(host, port, mode, timeout)
+    try:
+        sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+    except Exception:
+        try:
+            raw.close()
+        except OSError:
+            pass
+        raise
+    conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+    conn.sock = sock               # 注入已握手的 TLS 连接, 跳过 conn 自己的 connect
+    try:
+        conn.request("GET", path, headers={"Accept": accept,
+                                           "User-Agent": TMDB_UA})
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _https_get_json(url, timeout, mode):
+    """经指定通道做一次 HTTPS GET 并解析 JSON; 任何环节失败都抛异常。"""
+    status, body = _https_get(url, timeout, mode)
+    if status != 200:
+        raise OSError(f"HTTP {status} {body[:100].decode('utf-8', 'ignore')}")
+    return json.loads(body.decode("utf-8"))
+
+
+def _load_net_state():
+    """读取上次成功的通道(每次入库都是新进程, 靠落盘状态省掉重复试探)"""
+    if _TMDB_NET.get("mode") or not TMDB_API_DIRECT:
+        return
+    try:
+        with open(TMDB_API_NET_STATE, encoding="utf-8") as f:
+            mode = (json.load(f) or {}).get("mode")
+        if mode in TMDB_API_MODES:
+            _TMDB_NET["mode"] = mode
+    except Exception:
+        pass
+
+
+def _save_net_state(mode):
+    try:
+        os.makedirs(os.path.dirname(TMDB_API_NET_STATE), exist_ok=True)
+        with open(TMDB_API_NET_STATE, "w", encoding="utf-8") as f:
+            json.dump({"mode": mode, "ts": now().strftime("%Y-%m-%d %H:%M:%S")},
+                      f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _tmdb_api_json(path, params=None, timeout=None):
+    r"""GET TMDB API 路径 -> dict; 未配 key / 全通道失败返回 None。
+
+    通道策略: 命中过的通道优先(用常规超时, 失败**先原样重试一次**再判定失效 ——
+    本机代理偶发单次 read 超时, 直接换通道会把一次抖动升级成"整轮 TMDB 不可用");
+    未命中则按 TMDB_API_MODES 逐个试探(较短的探针超时)。全败则本轮置 "none",
+    后续调用直接返回 None, 由调用方回退 Emby —— 失败状态不落盘, 下次重新试探。"""
+    if not (TMDB_API_DIRECT and TMDB_API_KEY):
+        return None
+    q = {"api_key": TMDB_API_KEY, "language": "zh-CN"}
+    if params:
+        q.update(params)
+    url = TMDB_API_BASE + path + "?" + urllib.parse.urlencode(q)
+    full_to = timeout or TMDB_API_TIMEOUT
+
+    _load_net_state()
+    if _TMDB_NET.get("mode") == "none":
+        if time.time() < (_TMDB_NET.get("dead_until") or 0):
+            return None
+        _TMDB_NET["mode"] = None        # 冷却结束, 重新试探(本机代理偶发抖动会自愈)
+    order = []
+    if _TMDB_NET.get("mode"):
+        order.append(_TMDB_NET["mode"])
+    for m in TMDB_API_MODES:
+        if m not in order:
+            order.append(m)
+
+    errs = []
+    for mode in order:
+        cached = (_TMDB_NET.get("mode") == mode)
+        # 超时/次数按"是否已确定通道"分档:
+        #  * 已确定: 常规超时 + 3 次(本机代理偶发首个请求 DNS 解析超时, curl 实测同一
+        #    URL 第1次 20s 失败、第2/3次 6.7s/1.5s 成功, 故不因一次抖动就换通道);
+        #  * 未确定 + 代理: 探针给 10s × 2(代理的冷启动首连本来就慢);
+        #  * 未确定 + 直连: 6s × 1(裸连被丢包时快速排除, 不让它拖住整轮)。
+        if cached:
+            ato, tries = full_to, 3
+        elif mode != "direct":
+            ato, tries = min(full_to, TMDB_API_PROBE_TIMEOUT + 4), 2
+        else:
+            ato, tries = min(full_to, TMDB_API_PROBE_TIMEOUT), 1
+        for attempt in range(tries):
+            try:
+                data = _https_get_json(url, ato, mode)
+            except Exception as e:
+                msg = str(e).replace(TMDB_API_KEY, "***")   # 防密钥进日志
+                if attempt + 1 < tries:
+                    time.sleep(1.0 + attempt)               # 1s / 2s 退避后原地重试
+                    continue
+                errs.append(f"{mode} {type(e).__name__}: {msg[:100]}")
+                if cached:
+                    _TMDB_NET["mode"] = None                # 原通道确实失效, 重新探测
+                break
+            if not cached:
+                _TMDB_NET["mode"] = mode
+                _save_net_state(mode)
+                log(f"TMDB API 通道可用: {mode}")
+            return data
+    _TMDB_NET["mode"] = "none"
+    _TMDB_NET["dead_until"] = time.time() + TMDB_API_DEAD_COOLDOWN
+    log("TMDB API 全部通道不可用(" + "; ".join(errs) + ") -> 回退 Emby 反查", "WARN")
+    return None
+
+
+def tmdb_api_search(title, year_hint=None, timeout=None):
+    r"""官方 API /search/tv -> [(tmdb_id:int, 名称, 原名, 首播年str)]; 失败返回 []。
+
+    注意: **不要**默认带 first_air_date_year 检索 —— 传错年份(如第二季年份)会让
+    TMDB 返回 0 条, 与 Emby 那边的坑同源; 仅在无结果时才带年份消歧。"""
+    params = {"query": title, "include_adult": "false"}
+    if year_hint:
+        try:
+            params["first_air_date_year"] = str(int(year_hint))
+        except (TypeError, ValueError):
+            pass
+    data = _tmdb_api_json("/search/tv", params, timeout=timeout)
+    out = []
+    for it in (data or {}).get("results") or []:
+        out.append((it.get("id"), it.get("name") or "", it.get("original_name") or "",
+                    (it.get("first_air_date") or "")[:4]))
+    return out
+
+
+def tmdb_api_tv(tmdb_id, timeout=None):
+    """官方 API /tv/{id} -> 详情 dict(含 seasons[].season_number/name/air_date/
+    episode_count); 失败返回 None(带内存缓存)。"""
+    tid = str(tmdb_id or "").strip()
+    if not tid.isdigit():
+        return None
+    if tid in _TMDB_API_TV_MEM:
+        return _TMDB_API_TV_MEM[tid]
+    data = _tmdb_api_json(f"/tv/{tid}", timeout=timeout)
+    if not isinstance(data, dict) or not data.get("id"):
+        return None
+    _TMDB_API_TV_MEM[tid] = data
+    return data
+
+
+def tmdb_api_season(tmdb_id, season, timeout=None):
+    """官方 API /tv/{id}/season/{n} -> 季详情 dict(含 episodes[]); 失败返回 None。"""
+    tid = str(tmdb_id or "").strip()
+    try:
+        sn = int(season)
+    except (TypeError, ValueError):
+        return None
+    if not tid.isdigit():
+        return None
+    key = (tid, sn)
+    if key in _TMDB_API_SEASON_MEM:
+        return _TMDB_API_SEASON_MEM[key]
+    data = _tmdb_api_json(f"/tv/{tid}/season/{sn}", timeout=timeout)
+    if not isinstance(data, dict):
+        return None
+    _TMDB_API_SEASON_MEM[key] = data
+    return data
+
+
 _tmdb_year_cache = {}
 
 
 def tmdb_lookup(title, year_hint=None, timeout=25):
-    """经 Emby 服务端的 TMDB 远程搜索反查剧集, 返回 (首播年, TMDBId, 规范名) 或 (None, None, None)。
+    """反查剧集, 返回 (首播年, TMDBId, 规范名) 或 (None, None, None)。
+
+    通道优先级(2026-12-02 改造):
+      ① TMDB 官方 API —— 脚本自持查询, Emby 停机也照常工作;
+      ② Emby /Items/RemoteSearch/Series —— 兜底(内置 TMDB 凭据)。
+
+    语义(两条通道一致):
+      * 返回的年即 TMDB 的 first_air_date 年份, 这正是 Emby 匹配剧集所用的年份;
+      * 搜索时**不要**传入错误的 year 提示(如第二季年份), 否则 TMDB 返回 0 条。仅在
+        无结果时才带上 year_hint 重试, 用于消歧同名作品;
+      * 同名多版本作品(如 乱马½ 1989 版 / 2024 重制版): year_hint 传"该季播出年"
+        (ani-rss 目录年份), 多结果按与 hint 的年份距离排序, 取时间上最近的版本。"""
+    key = (title or "").strip()
+    if not key:
+        return None, None, None
+    # 缓存键必须带 year_hint: 同名不同版(乱马½ 1989 / 2024)是**两条不同结果**,
+    # 只按标题缓存会让后一次查询直接吃到前一次的答案(实测 1989 查询返回 2024 条目)。
+    ckey = (key, str(year_hint or ""))
+    if ckey in _tmdb_year_cache:
+        return _tmdb_year_cache[ckey]
+    if not USE_TMDB_YEAR:
+        return None, None, None
+
+    best = _tmdb_lookup_api(key, year_hint)
+    src = "API"
+    if not best[0]:
+        best = _tmdb_lookup_emby(key, year_hint, timeout)
+        src = "Emby"
+    if not best[0]:
+        _tmdb_year_cache[ckey] = (None, None, None)
+        log(f"TMDB 反查无结果(API 与 Emby 均未命中): {title}", "WARN")
+        return None, None, None
+    _tmdb_year_cache[ckey] = best
+    log(f"TMDB 反查({src}): {title} -> 首播年={best[0]} tmdbId={best[1]} 规范名={best[2]}")
+    return best
+
+
+def _tmdb_lookup_api(title, year_hint=None):
+    """① 官方 API 直查(不依赖 Emby), 返回 (首播年, TMDBId, 规范名) 或 (None,None,None)。"""
+    try:
+        results = tmdb_api_search(title)
+        if not results and year_hint:
+            results = tmdb_api_search(title, year_hint)
+        if not results:
+            return None, None, None
+        cands = [(idx, int(y) if _valid_year(y) else None, str(tid), nm, orig)
+                 for idx, (tid, nm, orig, y) in enumerate(results)]
+        if year_hint:
+            try:
+                hint = int(year_hint)
+            except (TypeError, ValueError):
+                hint = None
+            if hint:
+                # 年份接近优先; 同距按 TMDB 相关度顺序
+                cands.sort(key=lambda c: (abs(c[1] - hint) if c[1] else 10 ** 6, c[0]))
+        best = None
+        for idx, y, tid, nm, orig in cands:
+            if not y:
+                continue
+            best = (y, tid, nm)
+            if textually_confident(title, [nm, orig]):
+                break
+        if best is None:
+            _idx, y, tid, nm, _orig = cands[0]
+            best = (y, tid, nm)
+        return best
+    except Exception as e:
+        log(f"TMDB API 反查异常({title}): {type(e).__name__} {e}", "WARN")
+        return None, None, None
+
+
+def _tmdb_lookup_emby(title, year_hint=None, timeout=25):
+    """② 经 Emby 服务端的 TMDB 远程搜索反查剧集(兜底通道)。
 
     说明:
       * Emby 内置 TMDB 凭据, 调用 /emby/Items/RemoteSearch/Series 即可免 key 拿到 TMDB 结果;
-      * 返回的 ProductionYear 即 TMDB 的 first_air_date 年份, 这正是 Emby 匹配剧集所用的年份;
-      * 搜索时**不要**传入错误的 year 提示(如第二季年份), 否则 TMDB 返回 0 条。仅在无结果时
-        才带上 year_hint 重试, 用于消歧同名作品;
-      * 同名多版本作品(如 乱马½ 1989 版 / 2024 重制版): year_hint 传"该季播出年"(ani-rss
-        目录年份), 多结果按与 hint 的年份距离排序, 取时间上最近的版本。"""
-    key = title.strip()
-    if key in _tmdb_year_cache:
-        return _tmdb_year_cache[key]
-    if not USE_TMDB_YEAR or not title or not title.strip():
-        return None, None, None
+      * 返回的 ProductionYear 即 TMDB 的 first_air_date 年份。"""
     if not EMBY_HOST:
         return None, None, None
 
@@ -1073,8 +1464,7 @@ def tmdb_lookup(title, year_hint=None, timeout=25):
         if not results and year_hint:
             results = _search(with_year=True)
         if not results:
-            _tmdb_year_cache[key] = (None, None, None)
-            log(f"TMDB 远程搜索无结果: {title}", "WARN")
+            log(f"Emby 反查无结果: {title}", "WARN")
             return None, None, None
 
         cands = [(idx, _year_of(it), (it.get("ProviderIds") or {}).get("Tmdb"),
@@ -1098,12 +1488,9 @@ def tmdb_lookup(title, year_hint=None, timeout=25):
         if best is None:
             idx, y, tid, nm, _orig = cands[0]
             best = (y, tid, nm)
-        _tmdb_year_cache[key] = best
-        log(f"TMDB 反查: {title} -> 首播年={best[0]} tmdbId={best[1]} 规范名={best[2]}")
         return best
     except Exception as e:
-        log(f"TMDB 远程搜索失败({title}): {type(e).__name__} {e}", "WARN")
-        _tmdb_year_cache[key] = (None, None, None)
+        log(f"Emby 反查失败({title}): {type(e).__name__} {e}", "WARN")
         return None, None, None
 
 
@@ -1262,22 +1649,38 @@ def _existing_season_year(library_root, folder_name, season):
     用途: 长间隔续作仲裁——既有条目若已存在第 N 季且其首播年与本次任务的
     参考年(ani-rss 该季播出年)一致, 说明这季就属于该条目(实测: 黑色五叶草
     2017 条目的 Season 2 首播 2026-10-03, 与 ani-rss 的 2026 一致 → 对齐);
-    而"同名不同版"(乱马½ 1989 条目的 S2 首播 1989 ≠ 2024 重制版)不一致 → 拒配。"""
+    而"同名不同版"(乱马½ 1989 条目的 S2 首播 1989 ≠ 2024 重制版)不一致 → 拒配。
+
+    数据源: Emby 季条目 PremiereDate → 失败/停机时回退 TMDB 官方 API 的 air_date。"""
     try:
         sid = _emby_series_id(library_root, folder_name)
-        if not sid:
-            return None
-        req = urllib.request.Request(
-            EMBY_HOST.rstrip("/") + "/emby/Shows/" + sid + "/Seasons"
-            + "?Fields=PremiereDate,IndexNumber&api_key=" + EMBY_API_KEY)
-        with urllib.request.urlopen(req, timeout=15) as r:
-            data = json.loads(r.read().decode("utf-8"))
-        for s in data.get("Items") or []:
-            if s.get("IndexNumber") == int(season):
-                pd = (s.get("PremiereDate") or "")[:4]
-                return int(pd) if _valid_year(pd) else None
+        if sid:
+            req = urllib.request.Request(
+                EMBY_HOST.rstrip("/") + "/emby/Shows/" + sid + "/Seasons"
+                + "?Fields=PremiereDate,IndexNumber&api_key=" + EMBY_API_KEY)
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            for s in data.get("Items") or []:
+                if s.get("IndexNumber") == int(season):
+                    pd = (s.get("PremiereDate") or "")[:4]
+                    if _valid_year(pd):
+                        return int(pd)
     except Exception as e:
         log(f"查询既有季首播年失败({folder_name} S{season}): {type(e).__name__} {e}", "WARN")
+    return _tmdb_api_season_year(library_root, folder_name, season)
+
+
+def _tmdb_api_season_year(library_root, folder_name, season):
+    """TMDB 官方 API: 该剧第 season 季的首播年; 查不到返回 None。"""
+    try:
+        tid = _folder_tmdb_id(library_root, folder_name)
+        data = tmdb_api_tv(tid)
+        for s in (data or {}).get("seasons") or []:
+            if s.get("season_number") == int(season):
+                ad = (s.get("air_date") or "")[:4]
+                return int(ad) if _valid_year(ad) else None
+    except Exception as e:
+        log(f"TMDB 反查季首播年失败({folder_name} S{season}): {type(e).__name__} {e}", "WARN")
     return None
 
 
@@ -1314,7 +1717,8 @@ _WEB_SEASON_MEM = {}
 def _tmdb_web_get(url, timeout=20):
     r"""TMDB 官网 GET。⚠ 实测(2026-10-14): 伪装浏览器 UA 会触发 Cloudflare 挑战
     (403 "Just a moment..."), 而**不带 UA / 非浏览器 UA** 反而直通 200;
-    故请求头只用 Accept-Language, 依次尝试 [无 UA, curl UA]。"""
+    故请求头只用 Accept-Language, 依次尝试 [无 UA, curl UA]。
+    直连不通时(2026-12-02 起本机裸连被丢包)再走 tmdb 通道(代理)取同一页面。"""
     last_err = None
     for ua in (None, "curl/8.5.0"):
         headers = {"Accept-Language": "zh-CN,zh;q=0.9", "Accept": "text/html,*/*"}
@@ -1326,6 +1730,22 @@ def _tmdb_web_get(url, timeout=20):
                 return r.read().decode("utf-8", "ignore")
         except Exception as e:
             last_err = e
+    if TMDB_API_DIRECT:
+        modes = []
+        if _TMDB_NET.get("mode") and _TMDB_NET["mode"] != "none":
+            modes.append(_TMDB_NET["mode"])
+        for m in TMDB_API_MODES:
+            if m not in modes:
+                modes.append(m)
+        for mode in modes:
+            try:
+                status, body = _https_get(url, min(timeout, TMDB_API_PROBE_TIMEOUT),
+                                          mode, accept="text/html,*/*")
+                if status == 200:
+                    return body.decode("utf-8", "ignore")
+                last_err = OSError(f"HTTP {status}")
+            except Exception as e:
+                last_err = e
     raise last_err if last_err else RuntimeError("unknown error")
 
 
@@ -1343,32 +1763,22 @@ def _save_web_season_cache(disk, tmdb_id, result):
 
 def _tmdb_api_seasons(tmdb_id, timeout=20):
     r"""经 TMDB 官方 API(v3) 取季列表 -> {季号: 季名}; 未配 key/失败返回 None。
-    API 路径在 TMDB_API_KEY 非空时启用, 结构化 JSON 比页面解析稳健。"""
+    走 _tmdb_api_json(自带"直连/代理"通道选择), 结构化 JSON 比页面解析稳健。"""
     if not TMDB_API_KEY:
         return None
-    try:
-        url = (f"https://api.themoviedb.org/3/tv/{tmdb_id}"
-               f"?api_key={urllib.parse.quote(TMDB_API_KEY)}&language=zh-CN")
-        req = urllib.request.Request(url, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.loads(r.read().decode("utf-8"))
-        result = {}
-        for s in data.get("seasons") or []:
-            n = s.get("season_number")
-            if isinstance(n, int):
-                result[n] = s.get("name") or f"第 {n} 季"
-        if not result:
-            log(f"TMDB API 季列表为空({tmdb_id})", "WARN")
-            return None
-        log(f"TMDB 季列表(API): {tmdb_id} -> {sorted(result)}")
-        return result
-    except Exception as e:
-        # 防密钥泄漏: 异常信息里若带完整 URL 会把 api_key 写进日志, 统一打码
-        msg = str(e)
-        if TMDB_API_KEY:
-            msg = msg.replace(TMDB_API_KEY, "***")
-        log(f"TMDB API 季列表失败({tmdb_id}): {type(e).__name__} {msg}", "WARN")
+    data = tmdb_api_tv(tmdb_id, timeout=timeout)
+    if not data:
         return None
+    result = {}
+    for s in data.get("seasons") or []:
+        n = s.get("season_number")
+        if isinstance(n, int):
+            result[n] = s.get("name") or f"第 {n} 季"
+    if not result:
+        log(f"TMDB API 季列表为空({tmdb_id})", "WARN")
+        return None
+    log(f"TMDB 季列表(API): {tmdb_id} -> {sorted(result)}")
+    return result
 
 
 def tmdb_web_season_list(tmdb_id, timeout=20):
@@ -1434,27 +1844,50 @@ def tmdb_web_season_list(tmdb_id, timeout=20):
     return result
 
 
-def tmdb_web_seasons_for_folder(library_root, folder_name):
-    """按库内目录取该剧的 TMDB id(来自 Emby 条目 ProviderIds.Tmdb) 再查官网季列表。"""
-    if not TMDB_WEB_SEASONS:
-        return None
-    item = _emby_series_item(library_root, folder_name)
-    if not item:
-        return None
-    pids = item.get("ProviderIds") or {}
-    tid = ""
+def _emby_tmdb_id(item):
+    """从 Emby 条目里抠出 ProviderIds.Tmdb(字符串); 没有返回 ''。"""
+    pids = (item or {}).get("ProviderIds") or {}
     for k, v in pids.items():
         if str(k).lower() == "tmdb" and str(v).strip():
-            tid = str(v).strip()
-            break
+            return str(v).strip()
+    return ""
+
+
+def _folder_tmdb_id(library_root, folder_name):
+    r"""库内目录 -> TMDB id, 带缓存。
+
+    优先级: ① Emby 条目 ProviderIds.Tmdb(最准, 与 Emby 匹配结果一致);
+            ② 脚本自己按目录名反查 TMDB(去括号年份、带年份消歧) —— 这一条让
+               "季结构/集数校正"在 Emby 停机时依然成立, 不再整段静默跳过。"""
+    ckey = os.path.normcase(os.path.normpath(os.path.join(library_root, folder_name)))
+    cache = _TMDB_SEASON_CACHE.setdefault("#folderid", {})
+    if ckey in cache:
+        return cache[ckey]
+    tid = _emby_tmdb_id(_emby_series_item(library_root, folder_name))
+    if not tid.isdigit():
+        base, year = split_folder_year(folder_name)
+        _y, tid2, _nm = tmdb_lookup(base or folder_name, year_hint=(year or None))
+        if tid2 and str(tid2).strip().isdigit():
+            tid = str(tid2).strip()
+            log(f"TMDB id 反查(脚本自持): {folder_name} -> {tid}")
+    cache[ckey] = tid
+    return tid
+
+
+def tmdb_web_seasons_for_folder(library_root, folder_name):
+    """按库内目录取该剧的 TMDB id 再查权威季列表(Emby 仅作 id 来源之一)。"""
+    if not TMDB_WEB_SEASONS:
+        return None
+    tid = _folder_tmdb_id(library_root, folder_name)
     if not tid.isdigit():
         return None
     return tmdb_web_season_list(tid)
 
 
 def tmdb_season_layout(library_root, folder_name):
-    """查询 Emby 中该剧的 TMDB 季号列表(反映 TMDB 真实结构)。
-    返回季号 set; 条目不存在或查询失败返回 None。结果按目录缓存。"""
+    """TMDB 季号列表(反映真实季结构)。
+    数据源: Emby 季列表 → 回退 TMDB 官方 API/官网季列表(Emby 停机时仍可用)。
+    返回季号 set; 全部渠道失败返回 None。结果按目录缓存。"""
     ckey = os.path.normcase(os.path.normpath(os.path.join(library_root, folder_name)))
     if ckey in _TMDB_SEASON_CACHE:
         return _TMDB_SEASON_CACHE[ckey]
@@ -1473,6 +1906,11 @@ def tmdb_season_layout(library_root, folder_name):
             log(f"TMDB 季结构(经 Emby): {folder_name} -> {sorted(result)}")
         except Exception as e:
             log(f"查询 TMDB 季结构失败({folder_name}): {type(e).__name__} {e}", "WARN")
+    if not result:
+        web = tmdb_web_season_list(_folder_tmdb_id(library_root, folder_name))
+        if web:
+            result = set(web)
+            log(f"TMDB 季结构(脚本自持): {folder_name} -> {sorted(result)}")
     _TMDB_SEASON_CACHE[ckey] = result
     return result
 
@@ -1613,7 +2051,8 @@ def migrate_season_folder(library_root, folder_name, from_season, to_season, dry
 
 
 def tmdb_season_episode_counts(library_root, folder_name):
-    """查询 Emby 中该剧各 TMDB 季的已收录集数, 返回 {季号: 集数}; 失败返回 None。
+    """该剧各 TMDB 季的集数, 返回 {季号: 集数}; 失败返回 None。
+    数据源: Emby 已收录分集 → 回退 TMDB 官方 API(按已播出过滤)。
     Emby 的分集来自 TMDB, 集号为 TMDB 的"每季重排编号"(S2 从 E1 重新计数)。"""
     ckey = os.path.normcase(os.path.normpath(os.path.join(library_root, folder_name)))
     cache = _TMDB_SEASON_CACHE.setdefault("#epcounts", {})
@@ -1640,8 +2079,48 @@ def tmdb_season_episode_counts(library_root, folder_name):
                     + str({k: result[k] for k in sorted(result)}))
         except Exception as e:
             log(f"查询 TMDB 分集失败({folder_name}): {type(e).__name__} {e}", "WARN")
+    if not result:
+        result = _tmdb_api_episode_counts(library_root, folder_name)
     cache[ckey] = result
     return result
+
+
+def _tmdb_api_episode_counts(library_root, folder_name):
+    """TMDB 官方 API: 各季**已播出**的最大集号 {季号: 集数}; 失败返回 None。
+
+    与 Emby 口径对齐: Emby 只收录已播出的分集, 故按 air_date <= 今天 过滤;
+    air_date 为空的按已播出处理(TMDB 周更剧常先建列表再补日期)。"""
+    tid = _folder_tmdb_id(library_root, folder_name)
+    tv = tmdb_api_tv(tid)
+    if not tv:
+        return None
+    today = now().strftime("%Y-%m-%d")
+    counts = {}
+    for s in tv.get("seasons") or []:
+        sn = s.get("season_number")
+        if not isinstance(sn, int) or sn < 1:
+            continue
+        det = tmdb_api_season(tid, sn)
+        if not det:
+            # 任一季取不到就整体放弃: 残缺的集数表会让"续排偏移/总集数守卫"算错,
+            # 交给调用方按"未知"处理(保守不纠正), 绝不拿半张表去改集号。
+            log(f"TMDB 季 {sn} 分集获取失败, 本剧各季集数按未知处理({folder_name})", "WARN")
+            return None
+        mx = 0
+        for ep in det.get("episodes") or []:
+            num = ep.get("episode_number")
+            if not isinstance(num, int):
+                continue
+            ad = ep.get("air_date") or ""
+            if ad and ad > today:
+                continue            # 尚未播出, Emby 里也不会有
+            mx = max(mx, num)
+        if mx:
+            counts[sn] = mx
+    if counts:
+        log(f"TMDB 各季集数(脚本自持): {folder_name} -> "
+            + str({k: counts[k] for k in sorted(counts)}))
+    return counts or None
 
 
 def _cjk_runs(s):
@@ -1650,7 +2129,8 @@ def _cjk_runs(s):
 
 
 def tmdb_season_names(library_root, folder_name):
-    """查询 Emby 中该剧各 TMDB 季的季名, 返回 {季号: 季名}; 失败返回 None(带缓存)。
+    """该剧各 TMDB 季的季名, 返回 {季号: 季名}; 失败返回 None(带缓存)。
+    数据源: Emby 季名 → 回退 TMDB 官方 API/官网季列表。
     季名是判定"这个新季属于 TMDB 哪一季"的关键(如 JOJO 的 Season 6 名为「飙马野郎篇」)。"""
     ckey = os.path.normcase(os.path.normpath(os.path.join(library_root, folder_name)))
     cache = _TMDB_SEASON_CACHE.setdefault("#seasonnames", {})
@@ -1673,6 +2153,12 @@ def tmdb_season_names(library_root, folder_name):
                     + str({k: result[k] for k in sorted(result)}))
         except Exception as e:
             log(f"查询 TMDB 季名失败({folder_name}): {type(e).__name__} {e}", "WARN")
+    if not result:
+        web = tmdb_web_season_list(_folder_tmdb_id(library_root, folder_name))
+        if web:
+            result = dict(web)
+            log(f"TMDB 各季名称(脚本自持): {folder_name} -> "
+                + str({k: result[k] for k in sorted(result)}))
     cache[ckey] = result
     return result
 

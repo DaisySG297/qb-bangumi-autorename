@@ -92,6 +92,21 @@ pip install zhconv   # 繁简转换（也可放到脚本同目录 _vendor/ 下�
 | `QBR_DINGTALK_AT_ALL` | `false` | 是否 @所有人 |
 | `QBR_BGM_UA` | `qb-bangumi-autorename/1.0` | 请求 Bangumi API 的 User-Agent |
 
+**密钥优先级**：环境变量（上表 `QBR_*`）> `<工具目录>\secrets.json` > 空。不想设一堆环境变量时，可在工具目录（与脚本/exe 同级）放一个 `secrets.json`：
+
+```json
+{
+  "QB_API_KEY": "qbt_xxx",
+  "ANIRSS_API_KEY": "xxx",
+  "EMBY_API_KEY": "xxx",
+  "TMDB_API_KEY": "xxx",
+  "DINGTALK_WEBHOOK": "https://oapi.dingtalk.com/robot/send?access_token=xxx",
+  "DINGTALK_SECRET": "SECxxx"
+}
+```
+
+该文件已在 `.gitignore` 内。**任何情况下不要把凭据写回源码**——本仓库是公开的。
+
 ## qBittorrent 触发配置
 
 > 设置 → 下载 → 「Torrent 完成时运行外部程序」：
